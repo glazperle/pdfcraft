@@ -100,6 +100,7 @@ fn ranged() -> BlockStyle {
         underline: None,
         char_spacing: None,
         scale: None,
+        rise: None,
     };
     BlockStyle { ranges: vec![range], ..Default::default() }
 }
