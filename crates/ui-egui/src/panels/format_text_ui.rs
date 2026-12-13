@@ -24,13 +24,16 @@ use craft::theme::Rgba;
 use craft::ui::contract::ShowContainer as _;
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{HeaderStrength, Section};
-use pdfcraft_engine::text_list::ListKind;
 use pdfcraft_engine::text_script::Script;
 use pdfcraft_engine::{AddedText, FontFamily, TextAlign};
 
 use crate::PdfCraftApp;
 use crate::content_ui::TextDraft;
 use crate::edit_text_ui::{Extras, LineEditor, SelectionFormatting};
+
+// FINDER build: apart from the imports above, so the line main changed there and this one don't
+// meet when the change is applied to the release tag.
+use pdfcraft_engine::text_list::ListKind;
 
 /// A font picked in the font row. The caller applies it, since keeping the paragraph's own font
 /// also means restoring the family it started with.
