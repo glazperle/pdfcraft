@@ -512,7 +512,10 @@ impl LineEditor {
         if l.aligns != o.aligns || self.text != self.original || style != pdfcraft_engine::BlockStyle::default() {
             style.aligns = l.aligns.clone();
         }
-        if let Some(selection) = self.selection.filter(|s| !s.is_empty())
+        // With only a caret, a pending script stands for the selection: the character formatting goes to the raised
+        // runs, as it would with all of the text selected, and the spaces keep their own.
+        let selected = self.selection.filter(|s| !s.is_empty()).map(|s| selected_bytes(&self.text, &s));
+        if let Some(range) = selected.or_else(|| (!self.rise.is_empty()).then_some(0..self.text.len()))
             && (style.family.is_some()
                 || style.resource.is_some()
                 || style.size.is_some()
@@ -522,7 +525,7 @@ impl LineEditor {
                 || style.scale.is_some())
         {
             style.ranges.push(pdfcraft_engine::RangeStyle {
-                range: selected_bytes(&self.text, &selection),
+                range,
                 family: style.family.take(),
                 resource: style.resource.take(),
                 size: style.size.take(),
@@ -553,7 +556,13 @@ impl LineEditor {
     /// The paragraph's text and the runs it keeps from the page, while it is open.
     fn runs<'a>(&'a self, spans: &'a [(Range<usize>, usize)]) -> Option<pdfcraft_engine::text_script::Runs<'a>> {
         let (_, lines) = self.source.as_ref()?;
-        Some(pdfcraft_engine::text_script::Runs { text: &self.text, spans, lines, ratios: Default::default() })
+        let runs = pdfcraft_engine::text_script::Runs { text: &self.text, spans, lines, ratios: Default::default(), base_size: None };
+        Some(runs.with_base_size(self.picked_size()))
+    }
+
+    /// The size picked for the paragraph or its selection, which the raised runs are drawn from.
+    fn picked_size(&self) -> Option<f64> {
+        (self.size_chosen || self.look.size != self.look0.size).then_some(self.look.size)
     }
 
     /// The script the selection (all of the text without one) is raised or lowered in by text rise.
@@ -575,6 +584,20 @@ impl LineEditor {
         let changed = !rise.is_empty();
         self.rise = rise;
         changed
+    }
+
+    /// The text or the selection changed: a pending Superscript or Subscript (chosen but not applied, or left by a
+    /// refused edit) named the old text's bytes or another selection's, so it is dropped.
+    pub(crate) fn drop_pending_rise(&mut self) {
+        self.rise.clear();
+    }
+
+    /// The editor moved the selection from `before` to `now`: a pending script was chosen for `before`.
+    pub(crate) fn follow_selection(&mut self, before: TextSelection, now: TextSelection) {
+        self.selection = Some(now);
+        if before != now {
+            self.drop_pending_rise();
+        }
     }
 
     /// An explicit size commit also normalizes a mixed selection to the displayed value.
@@ -1383,6 +1406,7 @@ impl TextEditorHost for ParagraphHost<'_> {
                 range.start + kept
             }
         };
+        self.ed.drop_pending_rise();
         // Every edit of a list leaves its numbers one after another (a deleted item, a cut, a paste,
         // a joined row), as a word processor does.
         let caret = self.renumbered(caret).unwrap_or(caret);
@@ -1519,6 +1543,7 @@ fn editor_session(
     }
     let len = ed.text.chars().count();
     let mut selection = ed.selection.map_or_else(|| TextSelection::caret_at(len), |s| TextSelection::new(s.anchor.min(len), s.caret.min(len)));
+    let selection_before = selection;
     let origin = ed.rect.min;
     // An editor opened in this pass takes the keys at once. The press that opened it may lie in the
     // paragraph's reach outside the editor, where the editor sees a click away: it doesn't apply it.
@@ -1536,7 +1561,7 @@ fn editor_session(
         }
         (output, host.galley())
     };
-    ed.selection = Some(selection);
+    ed.follow_selection(selection_before, selection);
     if ed.has_changes() {
         ParagraphText::new(origin, Arc::clone(&galley), text_color).show_at(ui, page_clip);
     }
@@ -1818,6 +1843,37 @@ mod tests {
         }
     }
 
+    /// Text drawn too small to raise can be raised once a size it can be raised from is picked.
+    #[test]
+    fn a_picked_size_decides_whether_the_text_is_too_small_to_raise() {
+        let (app, mut ed) = preview_app();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        let mut lines = doc.text_lines(0);
+        lines.iter_mut().for_each(|l| l.size = 0.0000001);
+        ed.source = Some((doc.text_blocks(0).remove(0), lines));
+        ed.selection = Some(TextSelection::new(0, 7));
+        assert!(!ed.toggle_rise(pdfcraft_engine::text_script::Script::Super), "too small as it is drawn");
+        ed.choose_size(12.0);
+        assert!(ed.toggle_rise(pdfcraft_engine::text_script::Script::Super), "not too small at the picked size");
+    }
+
+    /// With only a caret, a size picked after Superscript reaches the raised words but not the
+    /// spaces between them, as with all of the text selected.
+    #[test]
+    fn a_size_picked_after_a_caret_only_superscript_leaves_the_spaces_alone() {
+        let (app, mut ed) = preview_app();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        ed.source = Some((doc.text_blocks(0).remove(0), doc.text_lines(0)));
+        ed.selection = None;
+        assert!(ed.toggle_rise(pdfcraft_engine::text_script::Script::Super));
+        ed.choose_size(20.0);
+        let style = ed.style();
+        assert_eq!(style.size, None, "no paragraph-wide size reaches the space");
+        let covered: Vec<&str> = style.ranges.iter().map(|r| &ed.text[r.range.clone()]).collect();
+        assert_eq!(covered, ["Preview", "text"], "{:?}", style.ranges);
+        assert!(style.ranges.iter().all(|r| r.size.is_some_and(|s| (s - 12.0).abs() < 1e-9)), "{:?}", style.ranges);
+    }
+
     /// A pending Superscript is a change to apply, and once applied it is no longer pending: the
     /// next apply has nothing to raise again.
     #[test]
@@ -1832,6 +1888,56 @@ mod tests {
         ed.applied();
         assert!(!ed.changes_with(&ed.text.clone()), "applied, nothing is pending");
         assert!(ed.style().ranges.is_empty(), "{:?}", ed.style().ranges);
+    }
+
+    /// A script a refused edit left pending names bytes of the old text: typing, Undo and Redo
+    /// drop it, so the new text can be applied.
+    #[test]
+    fn changing_the_text_drops_a_pending_script() {
+        let (mut app, mut ed) = preview_app();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        ed.source = Some((doc.text_blocks(0).remove(0), doc.text_lines(0)));
+        let raise = |ed: &mut LineEditor| {
+            ed.selection = None;
+            assert!(ed.toggle_rise(pdfcraft_engine::text_script::Script::Super));
+        };
+        raise(&mut ed);
+        let ctx = egui::Context::default();
+        let faces = BTreeMap::new();
+        let view = CanvasView::new(Rect::NOTHING, Point::ORIGIN, 1.0);
+        let mut host = ParagraphHost { ctx: &ctx, ed: &mut ed, faces: &faces, view, scale: 1.0, width: 400.0, origin: Pos2::ZERO, galley: None };
+        host.replace(0..8, "", EditKind::Deleted);
+        assert_eq!(ed.text, "text");
+        assert!(ed.rise.is_empty(), "typing: {:?}", ed.rise);
+
+        raise(&mut ed);
+        app.views[0].session.line_editor = Some(ed);
+        app.undo(&ctx);
+        let ed = app.views[0].session.line_editor.as_mut().unwrap();
+        assert_eq!(ed.text, "Preview text");
+        assert!(ed.rise.is_empty(), "Undo: {:?}", ed.rise);
+
+        raise(ed);
+        app.redo(&ctx);
+        let ed = app.views[0].session.line_editor.as_ref().unwrap();
+        assert_eq!(ed.text, "text");
+        assert!(ed.rise.is_empty(), "Redo: {:?}", ed.rise);
+    }
+
+    /// A script a refused edit left pending belongs to the selection it was chosen for: moving the
+    /// selection drops it, so a later format change cannot reach the old selection's text.
+    #[test]
+    fn moving_the_selection_drops_a_pending_script() {
+        let (app, mut ed) = preview_app();
+        let doc = app.session.get(app.views[0].id).unwrap();
+        ed.source = Some((doc.text_blocks(0).remove(0), doc.text_lines(0)));
+        let first = TextSelection::new(0, 2);
+        ed.selection = Some(first);
+        assert!(ed.toggle_rise(pdfcraft_engine::text_script::Script::Super));
+        ed.follow_selection(first, first);
+        assert!(!ed.rise.is_empty(), "the same selection keeps it");
+        ed.follow_selection(first, TextSelection::new(3, 5));
+        assert!(ed.rise.is_empty(), "{:?}", ed.rise);
     }
 
     #[test]

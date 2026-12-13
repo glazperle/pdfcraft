@@ -197,6 +197,9 @@ pub fn toggle(text: &str, range: Option<&Range<usize>>, script: Script) -> Optio
 /// it again instead of clearing it.
 pub const MIN_SCRIPT_SHIFT: f64 = 0.01;
 
+/// The most range styles one text edit takes (the edit layer and automation refuse more).
+pub const MAX_SCRIPT_RANGES: usize = 1024;
+
 /// How big a raised or lowered run is and how far it moves, as shares of the size of the text
 /// around it. ISO 32000-2 §9.3.7 defines text rise but gives no size or distance for a
 /// superscript or subscript, so these are settings. The default is 0.6 of the size, raised 0.34
@@ -262,12 +265,35 @@ pub struct Runs<'a> {
     pub lines: &'a [TextLine],
     /// The size and distance of a raised or lowered run.
     pub ratios: ScriptRatios,
+    /// The size the text around the runs is to be drawn at, when one is picked: the runs' own
+    /// sizes are then not what they are raised or lowered from.
+    pub base_size: Option<f64>,
+}
+
+/// The maximal stretches of `text` (which starts at byte `offset` of the paragraph) without whitespace.
+fn non_space_parts(text: &str, offset: usize) -> Vec<Range<usize>> {
+    let mut parts = Vec::new();
+    let mut start: Option<usize> = None;
+    for (i, c) in text.char_indices() {
+        match (c.is_whitespace(), start) {
+            (true, Some(s)) => {
+                parts.push(offset + s..offset + i);
+                start = None;
+            }
+            (false, None) => start = Some(i),
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        parts.push(offset + s..offset + text.len());
+    }
+    parts
 }
 
 impl<'a> Runs<'a> {
     /// A paragraph's editor text as the page draws it.
     pub fn of(block: &'a TextBlock, lines: &'a [TextLine]) -> Self {
-        Runs { text: &block.editor_text, spans: &block.spans, lines, ratios: ScriptRatios::default() }
+        Runs { text: &block.editor_text, spans: &block.spans, lines, ratios: ScriptRatios::default(), base_size: None }
     }
 
     /// These runs, raised and lowered by `ratios`.
@@ -275,15 +301,25 @@ impl<'a> Runs<'a> {
         Runs { ratios, ..self }
     }
 
+    /// These runs, raised and lowered from `size` points when one is given, instead of from the
+    /// size they are drawn at (a non-positive or non-finite `size` counts as none).
+    pub fn with_base_size(self, size: Option<f64>) -> Self {
+        Runs { base_size: size.filter(|s| s.is_finite() && *s > 0.0), ..self }
+    }
+
     /// The parts of the text in `range` (UTF-8 bytes; all of it when `None`) other than spaces, and
     /// the run each is drawn in.
     fn within(self, range: Option<&Range<usize>>) -> impl Iterator<Item = (Range<usize>, &'a TextLine)> {
         let range = span(self.text, range);
-        self.spans.iter().filter_map(move |(bytes, line)| {
-            let part = bytes.start.max(range.start)..bytes.end.min(range.end);
-            self.text.get(part.clone()).filter(|t| !t.trim().is_empty())?;
-            Some((part, self.lines.get(*line)?))
-        })
+        self.spans
+            .iter()
+            .filter_map(move |(bytes, line)| {
+                let part = bytes.start.max(range.start)..bytes.end.min(range.end);
+                let line = self.lines.get(*line)?;
+                let text = self.text.get(part.clone())?;
+                Some(non_space_parts(text, part.start).into_iter().map(move |piece| (piece, line)))
+            })
+            .flatten()
     }
 
     /// The size of the text around the run `line` drawing the text at byte `at`: its own size when
@@ -317,12 +353,30 @@ impl<'a> Runs<'a> {
     /// bytes; all of it when `None`) in `script` — smaller, on a raised or lowered baseline, its
     /// characters and font unchanged — or, when it is all in `script` already
     /// ([`Runs::script`]), back on the baseline at the size around it. Empty when the range has
-    /// no text. Neighbouring parts of one size and rise, apart by spaces at most, are one range.
+    /// no text, and when putting it in `script` would move it less than [`MIN_SCRIPT_SHIFT`] or
+    /// so little that [`Script::of_rise`] reads it as on the baseline (a second call would then
+    /// shrink it again instead of clearing it). Neighbouring
+    /// parts of one size and rise that touch are one range; spaces are in none, unless that would
+    /// take more than [`MAX_SCRIPT_RANGES`] ranges: parts apart by spaces only are then one range.
     pub fn rise_ranges(self, range: Option<&Range<usize>>, script: Script) -> Vec<RangeStyle> {
         let off = self.script(range) == Some(script);
+        let shift = self.ratios.rise(script).abs();
+        if !off && (shift.is_nan() || shift < MIN_SCRIPT_SHIFT) {
+            return Vec::new();
+        }
+        let parts = self.styled_parts(range, script, off);
+        if !off && parts.iter().any(|p| !Self::reads_as(p, script)) {
+            return Vec::new();
+        }
+        let apart = self.merged(parts.clone(), false);
+        if apart.len() > MAX_SCRIPT_RANGES { self.merged(parts, true) } else { apart }
+    }
+
+    /// `parts` with each one that continues the one before ([`Runs::joins`]) merged into it.
+    fn merged(self, parts: Vec<RangeStyle>, across_spaces: bool) -> Vec<RangeStyle> {
         let mut merged: Vec<RangeStyle> = Vec::new();
-        for next in self.styled_parts(range, script, off) {
-            if let Some(last) = merged.last_mut().filter(|last| self.joins(last, &next)) {
+        for next in parts {
+            if let Some(last) = merged.last_mut().filter(|last| self.joins(last, &next, across_spaces)) {
                 last.range.end = next.range.end;
             } else {
                 merged.push(next);
@@ -331,11 +385,24 @@ impl<'a> Runs<'a> {
         merged
     }
 
-    /// Whether `next` continues `last`: the same size and rise, and only spaces between them.
-    fn joins(self, last: &RangeStyle, next: &RangeStyle) -> bool {
-        last.size == next.size
-            && last.rise == next.rise
-            && self.text.get(last.range.end..next.range.start).is_some_and(|gap| gap.chars().all(|c| c == ' '))
+    /// Whether putting the text in `range` in `script` would give some run a rise that
+    /// [`Script::of_rise`] reads as the baseline, the text being that small: [`Runs::rise_ranges`]
+    /// then returns no ranges. False when the text is in `script` already, as clearing it is
+    /// never too small.
+    pub fn too_small(self, range: Option<&Range<usize>>, script: Script) -> bool {
+        self.script(range) != Some(script) && self.styled_parts(range, script, false).iter().any(|p| !Self::reads_as(p, script))
+    }
+
+    fn reads_as(part: &RangeStyle, script: Script) -> bool {
+        Script::of_rise(part.rise.unwrap_or(0.0)) == Some(script)
+    }
+
+    /// Whether `next` continues `last`: the same size and rise, with nothing between them (or
+    /// only spaces, when `across_spaces`).
+    fn joins(self, last: &RangeStyle, next: &RangeStyle, across_spaces: bool) -> bool {
+        let gap = self.text.get(last.range.end..next.range.start);
+        let close = if across_spaces { gap.is_some_and(|g| g.chars().all(|c| c == ' ')) } else { gap == Some("") };
+        last.size == next.size && last.rise == next.rise && close
     }
 
     /// One range style per part of the text in `range` ([`Runs::within`]).
@@ -343,7 +410,7 @@ impl<'a> Runs<'a> {
         self.within(range)
             .filter(|(_, line)| line.size.is_finite() && line.size > 0.0)
             .map(|(part, line)| {
-                let base = self.around(part.start, line);
+                let base = self.base_size.unwrap_or_else(|| self.around(part.start, line));
                 let (size, rise) = if off { (base, 0.0) } else { (base * self.ratios.size, base * self.ratios.rise(script)) };
                 RangeStyle {
                     range: part,
@@ -494,6 +561,30 @@ mod tests {
         assert!(runs.rise_ranges(Some(&space), Script::Super).is_empty(), "nothing to raise");
     }
 
+    /// Spaces are in no range: not inside one run, and not between two runs of one size and rise.
+    #[test]
+    fn rise_ranges_leave_spaces_out_of_every_range() {
+        let (block, lines) = paragraph("BT /F1 10 Tf 72 700 Td (ab cd) Tj ET");
+        let ranges = Runs::of(&block, &lines).rise_ranges(None, Script::Super);
+        let covered: Vec<&str> = ranges.iter().map(|r| &block.editor_text[r.range.clone()]).collect();
+        assert_eq!(covered, ["ab", "cd"], "{ranges:?}");
+        let (block, lines) = paragraph("BT /F1 10 Tf 72 700 Td (ab) Tj ( ) Tj (cd) Tj ET");
+        let ranges = Runs::of(&block, &lines).rise_ranges(None, Script::Super);
+        let covered: Vec<&str> = ranges.iter().map(|r| &block.editor_text[r.range.clone()]).collect();
+        assert_eq!(covered, ["ab", "cd"], "{ranges:?}");
+    }
+
+    /// A run of more words than one edit takes ranges for is raised as one range, spaces included,
+    /// so the edit still goes through whole.
+    #[test]
+    fn rise_ranges_of_a_long_run_stay_within_one_edit() {
+        let words = vec!["a"; MAX_SCRIPT_RANGES + 1].join(" ");
+        let (block, lines) = paragraph(&format!("BT /F1 10 Tf 72 700 Td ({words}) Tj ET"));
+        let ranges = Runs::of(&block, &lines).rise_ranges(None, Script::Super);
+        assert_eq!(ranges.len(), 1, "one range, not one per word");
+        assert_eq!(ranges.first().map(|r| r.range.clone()), Some(0..block.editor_text.trim_end().len()));
+    }
+
     /// Plain text is raised to 0.6 of its size by 0.34 of it, and lowered by 0.18 of it.
     #[test]
     fn rise_ranges_raise_and_lower_plain_text_at_the_ratios() {
@@ -525,6 +616,27 @@ mod tests {
             Runs::of(&block, &lines).with_ratios(ratios).rise_ranges(Some(&range), Script::Super)[0].size.unwrap()
         };
         assert!((alone("BT /F1 6 Tf 4 Ts 72 700 Td (2) Tj ET") - 12.0).abs() < 1e-9, "its own size undone by 0.5");
+        // A distance too small to read back as raised or lowered changes nothing; the other script still works.
+        for (ratios, refused, kept) in [((0.6, 0.0, 0.2), Script::Super, Script::Sub), ((0.6, 0.3, 0.001), Script::Sub, Script::Super)] {
+            let runs = Runs::of(&block, &lines).with_ratios(ScriptRatios::new(ratios.0, ratios.1, ratios.2).unwrap());
+            assert!(runs.rise_ranges(Some(&two), refused).is_empty(), "{ratios:?}");
+            assert_eq!(runs.rise_ranges(Some(&two), kept).len(), 1, "{ratios:?}");
+        }
+        // At a small enough size even the least share moves too little to read back as raised.
+        let (tiny, tiny_lines) = paragraph("BT /F1 0.00005 Tf 72 700 Td (x2) Tj ET");
+        let tiny_two = bytes_of(&tiny.editor_text, "2");
+        let least = ScriptRatios::new(0.6, MIN_SCRIPT_SHIFT, MIN_SCRIPT_SHIFT).unwrap();
+        let tiny_runs = Runs::of(&tiny, &tiny_lines).with_ratios(least);
+        assert!(tiny_runs.rise_ranges(Some(&tiny_two), Script::Super).is_empty(), "a rise read as the baseline is not applied");
+        assert!(tiny_runs.too_small(Some(&tiny_two), Script::Super), "and the text is said to be too small");
+        assert!(!Runs::of(&block, &lines).with_ratios(least).too_small(Some(&two), Script::Super));
+        // A size picked for the text decides, not the size it is drawn at now.
+        assert!(!tiny_runs.with_base_size(Some(12.0)).too_small(Some(&tiny_two), Script::Super));
+        let picked = tiny_runs.with_base_size(Some(12.0)).rise_ranges(Some(&tiny_two), Script::Super);
+        assert!(picked.len() == 1 && (picked[0].size.unwrap() - 7.2).abs() < 1e-9, "{picked:?}");
+        assert!(Runs::of(&block, &lines).with_ratios(least).with_base_size(Some(0.00005)).too_small(Some(&two), Script::Super));
+        let big = Runs::of(&block, &lines).with_ratios(least).rise_ranges(Some(&two), Script::Super);
+        assert!(big.len() == 1 && Script::of_rise(big[0].rise.unwrap()) == Some(Script::Super), "at a usual size it is: {big:?}");
         for bad in [(0.0, 0.3, 0.2), (1.5, 0.3, 0.2), (0.6, -0.1, 0.2), (0.6, 0.3, f64::NAN), (f64::INFINITY, 0.3, 0.2)] {
             assert_eq!(ScriptRatios::new(bad.0, bad.1, bad.2), None, "{bad:?}");
         }
