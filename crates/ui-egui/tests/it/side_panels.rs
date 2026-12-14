@@ -214,18 +214,10 @@ fn the_drawer_s_open_recent_row_is_in_the_interface_language_with_recent_files()
     });
     h.set_option("language", "de").unwrap();
     h.run_steps(4);
-    // The drawer's search field, named for the search in either language.
-    fn search<'a>(h: &'a Harness<'static, PdfCraftApp>) -> Option<egui_kittest::Node<'a>> {
-        h.query_all_by(|n| n.role() == Role::TextInput && n.label().is_some_and(|l| ["search", "such"].iter().any(|w| l.to_lowercase().contains(w))))
-            .next()
-    }
     h.get_by_label(tr(de, "Edit toolbar")).click();
     h.run_steps(3);
     // The search finds the row by its English name too, and brings it into view.
-    search(&h).expect("the drawer's search field").click();
-    h.run_steps(2);
-    search(&h).expect("the drawer's search field").type_text("Open Recent");
-    h.run_steps(3);
+    drawer_search(&mut h, "Open Recent");
     assert!(h.query_all_by_role_and_label(Role::ListItem, &open_recent).next().is_some(), "the drawer's {open_recent:?} row");
     assert!(h.query_all_by_role_and_label(Role::ListItem, "Open Recent").next().is_none(), "the drawer's Open Recent row is in English");
     h.get_by_label(tr(de, "Edit toolbar")).click();
@@ -238,6 +230,45 @@ fn the_drawer_s_open_recent_row_is_in_the_interface_language_with_recent_files()
     for name in ["first.pdf", "second.pdf"] {
         crate::support::menu_row(&h, name);
     }
+}
+
+/// Types `text` into the open toolbar drawer's search field (named for the search in English or
+/// German).
+fn drawer_search(h: &mut Harness<'static, PdfCraftApp>, text: &str) {
+    fn field<'a>(h: &'a Harness<'static, PdfCraftApp>) -> egui_kittest::Node<'a> {
+        h.query_all_by(|n| n.role() == Role::TextInput && n.label().is_some_and(|l| ["search", "such"].iter().any(|w| l.to_lowercase().contains(w))))
+            .next()
+            .expect("the drawer's search field")
+    }
+    field(h).click();
+    h.run_steps(2);
+    field(h).type_text(text);
+    h.run_steps(3);
+}
+
+/// The drawer's group headings are in the interface language, named as the app names that part
+/// elsewhere, not after the command ids ("Ocr"). The search keeps a heading over a tool it finds.
+#[test]
+fn the_drawer_s_group_headings_are_in_the_interface_language() {
+    use pdfcraft_ui_egui::i18n::{Lang, tr};
+    if crate::support::skip_without_catalogs("the_drawer_s_group_headings_are_in_the_interface_language") {
+        return;
+    }
+    let de = Lang::from_code("de").unwrap();
+    let heading = tr(de, "Scan & OCR");
+    // A missing translation shows in English and is no failure.
+    if heading == "Scan & OCR" {
+        eprintln!("skipping: German has no row for \"Scan & OCR\"");
+        return;
+    }
+    let mut h = harness(|_| {});
+    h.set_option("language", "de").unwrap();
+    h.run_steps(4);
+    h.get_by_label(tr(de, "Edit toolbar")).click();
+    h.run_steps(3);
+    drawer_search(&mut h, "Enhance camera image");
+    assert!(h.query_all_by_label(heading).next().is_some(), "the text recognition group's heading {heading:?}");
+    assert!(h.query_all_by_label("Ocr").next().is_none(), "a heading made from the command ids");
 }
 
 /// Clicks the mode bar's tab for a workspace.
